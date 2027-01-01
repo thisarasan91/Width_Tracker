@@ -91,6 +91,7 @@ class QCWidthApp:
         self.capture = QCCapture()
         self.mode = "setup"
         self.article_ids: dict[str, str] = {}
+        self.article_list_open = False
         self.active_article_id: str | None = None
         self.active_batch_number = ""
         self.last_saved_batch: tuple[str, int] | None = None
@@ -133,7 +134,6 @@ class QCWidthApp:
     def build_ui(self) -> None:
         self.root.title("QC Width Tracker")
         self.root.geometry("800x480")
-        self.root.option_add("*TCombobox*Listbox.font", "TkDefaultFont 14")
         style = ttk.Style(self.root)
         style.configure("Touch.TButton", padding=(9, 7), font=("TkDefaultFont", 12))
         style.configure("Keyboard.TButton", padding=(3, 6), font=("TkDefaultFont", 12))
@@ -152,11 +152,11 @@ class QCWidthApp:
         self.setup_page.columnconfigure(1, weight=1)
         self.setup_page.grid(row=1, column=0, sticky="nsew")
         ttk.Label(self.setup_page, text="Elastic article number").grid(row=0, column=0, sticky="w", padx=(0, 12))
-        self.article_picker = ttk.Combobox(
-            self.setup_page, textvariable=self.article_number, state="readonly", font=("TkDefaultFont", 14)
+        self.article_picker = ttk.Button(
+            self.setup_page, text="Select article number ▾", width=24, style="Touch.TButton",
+            command=self.toggle_article_list, state="disabled",
         )
         self.article_picker.grid(row=0, column=1, sticky="ew")
-        self.article_picker.bind("<<ComboboxSelected>>", self.select_article)
         ttk.Button(
             self.setup_page, text="Refresh articles", style="Touch.TButton",
             command=lambda: self.request_network(refresh=True),
@@ -164,6 +164,23 @@ class QCWidthApp:
         ttk.Label(self.setup_page, textvariable=self.article_status, wraplength=650).grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(1, 4)
         )
+
+        self.article_menu = ttk.Frame(self.setup_page)
+        self.article_menu.columnconfigure(0, weight=1)
+        self.article_menu.rowconfigure(0, weight=1)
+        self.article_list = tk.Listbox(
+            self.article_menu, width=1, height=6, font=("TkDefaultFont", 18), exportselection=False,
+            background="#ffffff", foreground="#111827", selectbackground="#1d4ed8", selectforeground="#ffffff",
+        )
+        self.article_list.grid(row=0, column=0, sticky="nsew")
+        vertical = tk.Scrollbar(self.article_menu, orient="vertical", width=26, command=self.article_list.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = tk.Scrollbar(self.article_menu, orient="horizontal", command=self.article_list.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.article_list.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.article_list.bind("<ButtonRelease-1>", self.choose_article)
+        self.article_list.bind("<Return>", lambda _event: self.choose_article())
+        self.article_list.bind("<Escape>", self.close_article_list)
 
         self.batch_input = ttk.Frame(self.setup_page)
         self.batch_input.columnconfigure(1, weight=1)
@@ -203,18 +220,18 @@ class QCWidthApp:
             command=lambda: self.batch_number.set(""),
         ).grid(row=3, column=18, columnspan=2, sticky="ew", padx=2, pady=2)
 
-        setup_actions = ttk.Frame(self.setup_page)
-        setup_actions.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
+        self.setup_actions = ttk.Frame(self.setup_page)
+        self.setup_actions.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         self.start_button = ttk.Button(
-            setup_actions, text="Start batch", style="Touch.TButton", command=self.start_batch,
+            self.setup_actions, text="Start batch", style="Touch.TButton", command=self.start_batch,
         )
         self.start_button.pack(side="left", padx=(0, 8))
         self.start_button.state(["disabled"])
         ttk.Button(
-            setup_actions, text="Manual", style="Touch.TButton", command=lambda: self.open_camera("manual"),
+            self.setup_actions, text="Manual", style="Touch.TButton", command=lambda: self.open_camera("manual"),
         ).pack(side="left", padx=(0, 8))
         ttk.Button(
-            setup_actions, text="Calibrate", style="Touch.TButton", command=lambda: self.open_camera("calibration"),
+            self.setup_actions, text="Calibrate", style="Touch.TButton", command=lambda: self.open_camera("calibration"),
         ).pack(side="left")
 
         self.camera_page = ttk.Frame(container)
@@ -250,21 +267,74 @@ class QCWidthApp:
         )
 
     def show_articles(self, articles: list[dict[str, str]]) -> None:
+        previous_numbers = tuple(self.article_ids)
         self.article_ids = {article["article_number"]: article["id"] for article in articles}
-        self.article_picker.configure(values=tuple(self.article_ids))
+        if tuple(self.article_ids) != previous_numbers:
+            self.article_list.delete(0, tk.END)
+            self.article_list.insert(tk.END, *self.article_ids)
         if self.article_number.get() not in self.article_ids:
             self.article_number.set("")
-        self.select_article()
+        if not self.article_ids:
+            self.article_list_open = False
+        self.article_picker.state(["!disabled" if self.article_ids else "disabled"])
+        self.update_article_controls()
         self.article_status.set(
             f"{len(articles)} article numbers available" if articles else "Add an elastic article number in the web app"
         )
 
-    def select_article(self, _event: tk.Event | None = None) -> None:
+    def toggle_article_list(self) -> None:
+        if self.article_list_open:
+            self.close_article_list()
+            return
+
+        self.article_list_open = True
+        self.update_article_controls()
+        self.article_list.selection_clear(0, tk.END)
+        selected = self.article_number.get()
+        if selected in self.article_ids:
+            index = list(self.article_ids).index(selected)
+            self.article_list.selection_set(index)
+            self.article_list.activate(index)
+            self.article_list.see(index)
+        self.article_list.focus_set()
+
+    def close_article_list(self, _event: tk.Event | None = None) -> str:
+        self.article_list_open = False
+        self.update_article_controls()
+        self.article_picker.focus_set()
+        return "break"
+
+    def choose_article(self, event: tk.Event | None = None) -> None:
+        if event is None:
+            selection = self.article_list.curselection()
+            if not selection:
+                return
+            index = selection[0]
+        else:
+            index = self.article_list.nearest(event.y)
+            bounds = self.article_list.bbox(index)
+            if bounds is None or not bounds[1] <= event.y < bounds[1] + bounds[3]:
+                return
+
+        self.article_number.set(self.article_list.get(index))
+        self.close_article_list()
+        self.batch_entry.focus_set()
+
+    def update_article_controls(self) -> None:
+        label = self.article_number.get() or "Select article number"
+        self.article_picker.configure(text=f"{label} {'▴' if self.article_list_open else '▾'}")
+        self.setup_page.rowconfigure(2, weight=int(self.article_list_open))
+        if self.article_list_open:
+            self.batch_input.grid_remove()
+            self.setup_actions.grid_remove()
+            self.article_menu.grid(row=2, column=0, columnspan=3, sticky="nsew")
+            return
+
+        self.article_menu.grid_remove()
+        self.setup_actions.grid()
         if self.article_number.get() in self.article_ids:
             self.batch_input.grid(row=2, column=0, columnspan=3, sticky="ew")
             self.start_button.state(["!disabled"])
-            if _event is not None:
-                self.batch_entry.focus_set()
         else:
             self.batch_input.grid_remove()
             self.start_button.state(["disabled"])
