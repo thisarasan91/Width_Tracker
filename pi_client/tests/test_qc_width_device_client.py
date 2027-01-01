@@ -63,6 +63,32 @@ class QCDeviceClientTests(unittest.TestCase):
         self.assertEqual(restarted.cached_articles(), self.articles)
 
     @patch("pi_client.qc_width_device_client.requests.request")
+    def test_article_refresh_uses_the_vercel_https_api_from_a_pasted_page_url(self, request):
+        request.return_value = response({"articles": self.articles})
+        for url in (
+            "  http://width-tracker.vercel.app/qc-width-tracker/  ",
+            "width-tracker.vercel.app/qc-width-tracker?from=2027-01-01",
+        ):
+            with self.subTest(url=url), patch.dict(os.environ, {"WIDTH_DEVICE_API_BASE": url}):
+                client = QCDeviceClient(self.config)
+                self.assertEqual(client.refresh_articles(), self.articles)
+                self.assertEqual(request.call_args.args[1], "https://width-tracker.vercel.app/api/device/qc/articles")
+                self.assertFalse(request.call_args.kwargs["allow_redirects"])
+
+    @patch("pi_client.qc_width_device_client.requests.request")
+    def test_http_400_identifies_the_failed_operation_and_keeps_a_saved_batch(self, request):
+        request.return_value = Mock(status_code=400, json=Mock(side_effect=ValueError))
+        with self.assertRaisesRegex(QCDeviceClientError, r"Article download failed \(HTTP 400\).*WIDTH_DEVICE_API_BASE"):
+            self.client.refresh_articles()
+
+        batch_id = self.client.enqueue_batch("article1", "BOX100", self.measurements)
+        request.return_value = response({"message": "Invalid QC batch JSON."}, 400)
+        result = self.client.sync_pending()
+        self.assertEqual(result.error, "Batch upload failed (HTTP 400). Invalid QC batch JSON.")
+        self.assertEqual(result.pending_count, 1)
+        self.assertEqual(request.call_args.kwargs["json"]["client_batch_id"], batch_id)
+
+    @patch("pi_client.qc_width_device_client.requests.request")
     def test_queued_batch_replays_same_content_when_upload_response_is_lost(self, request):
         batch_id = self.client.enqueue_batch("article1", "BOX100", self.measurements)
         request.side_effect = requests.Timeout()

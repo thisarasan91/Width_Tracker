@@ -270,7 +270,7 @@ cp qc_device_config.example.json qc_device_config.json
 chmod 600 qc_device_config.json
 ```
 
-Enter the shared web app URL and the new Pi's token in `qc_device_config.json`, then run `python3 pi_qc_width_app.py`.
+The example uses `https://width-tracker.vercel.app` as the shared web app URL. Enter the new Pi's token in `qc_device_config.json`, then run `python3 pi_qc_width_app.py`. A `WIDTH_DEVICE_API_BASE` or `WIDTH_DEVICE_TOKEN` environment variable takes precedence over the file.
 
 1. On the first run, select **Calibrate** and place a known-width reference in the packing-box camera fixture. The reference defaults to 100 mm. Set `WIDTH_CALIBRATION_WIDTH_MM` in the environment before launch to use a different reference width. The station keeps its own calibration in `qc_edge_detect_settings.json`.
 2. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.

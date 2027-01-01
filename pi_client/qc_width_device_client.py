@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlsplit
 
 import requests
 
@@ -52,15 +53,40 @@ def _load_config(path: Path) -> dict[str, str]:
     return config
 
 
+def _server_base(value: str) -> str:
+    try:
+        url = urlsplit(value if "://" in value else f"https://{value}")
+        host = url.hostname
+        port = url.port
+    except ValueError as exc:
+        raise QCDeviceClientError("Check WIDTH_DEVICE_API_BASE in qc_device_config.json.") from exc
+
+    if url.scheme not in ("http", "https") or not host or url.username is not None or any(
+        character.isspace() for character in url.netloc
+    ):
+        raise QCDeviceClientError("Check WIDTH_DEVICE_API_BASE in qc_device_config.json.")
+
+    if url.scheme == "http" and host.endswith(".vercel.app"):
+        url = url._replace(scheme="https", netloc=host if port == 80 else url.netloc)
+
+    path = url.path.rstrip("/")
+    if path == "/qc-width-tracker":
+        path = ""
+    return url._replace(path=path, query="", fragment="").geturl()
+
+
 class QCDeviceClient:
     """Keep the article cache and unacknowledged batches in a local SQLite file."""
 
     def __init__(self, config_path: Path = CONFIG_PATH) -> None:
         config_path = Path(config_path)
         config = _load_config(config_path)
-        api_base = os.getenv("WIDTH_DEVICE_API_BASE") or config.get("WIDTH_DEVICE_API_BASE")
-        self.api_base = (api_base or "http://localhost:3000").rstrip("/")
-        self.device_token = os.getenv("WIDTH_DEVICE_TOKEN") or config.get("WIDTH_DEVICE_TOKEN", "")
+        self.api_base = (
+            os.getenv("WIDTH_DEVICE_API_BASE", "").strip()
+            or config.get("WIDTH_DEVICE_API_BASE", "").strip()
+            or "http://localhost:3000"
+        )
+        self.device_token = os.getenv("WIDTH_DEVICE_TOKEN", "").strip() or config.get("WIDTH_DEVICE_TOKEN", "").strip()
         database_name = os.getenv("WIDTH_QC_DB_PATH") or config.get("WIDTH_QC_DB_PATH")
         self.database_path = config_path.parent / Path(database_name or "qc_width_tracker.sqlite3").expanduser()
         self._sync_lock = threading.Lock()
@@ -98,10 +124,12 @@ class QCDeviceClient:
         if not self.device_token:
             raise QCDeviceClientError("WIDTH_DEVICE_TOKEN is required for cloud sync.")
 
+        api_base = _server_base(self.api_base)
+        operation = "Article download" if method == "GET" else "Batch upload"
         try:
             response = requests.request(
                 method,
-                f"{self.api_base}{endpoint}",
+                f"{api_base}{endpoint}",
                 headers={"Authorization": f"Bearer {self.device_token}"},
                 json=payload,
                 timeout=REQUEST_TIMEOUT,
@@ -117,8 +145,12 @@ class QCDeviceClient:
 
         if response.status_code != 200:
             reason = body.get("message") if isinstance(body, dict) else None
-            detail = f": {reason}" if isinstance(reason, str) else ""
-            raise QCDeviceClientError(f"QC server returned HTTP {response.status_code}{detail}", response.status_code)
+            message = f"{operation} failed (HTTP {response.status_code})."
+            if isinstance(reason, str) and reason.strip():
+                message = f"{message} {reason}"
+            elif response.status_code == 400 or 300 <= response.status_code < 400:
+                message = f"{message} Check WIDTH_DEVICE_API_BASE in qc_device_config.json."
+            raise QCDeviceClientError(message, response.status_code)
         if not isinstance(body, dict):
             raise QCDeviceClientError("QC server returned an invalid response.")
 

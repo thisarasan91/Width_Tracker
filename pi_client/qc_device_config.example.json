@@ -1,5 +1,5 @@
 {
-  "WIDTH_DEVICE_API_BASE": "https://your-vercel-app.vercel.app",
+  "WIDTH_DEVICE_API_BASE": "https://width-tracker.vercel.app",
   "WIDTH_DEVICE_TOKEN": "wtk_your_qc_device_token",
   "WIDTH_QC_DB_PATH": "qc_width_tracker.sqlite3"
 }
