@@ -5,26 +5,14 @@ import { Download, FileText, RefreshCw } from "lucide-react";
 import { DateRangePicker } from "@/components/DateRangePicker";
 import { buildFilterQueryString, type MeasurementFilters } from "@/lib/measurementFilters";
 import { formatCompactDateTime, formatNumber } from "@/lib/format";
-import type { Device, Program } from "@/lib/types";
-
-type ReportRow = {
-  timestamp: string;
-  width: number;
-  reading_label: string;
-  device_name: string;
-  program_name: string;
-};
-
-type ReportPayload = {
-  title: string;
-  programName: string;
-  dateRange: string;
-  rows: ReportRow[];
-};
+import { isQcReportDevice, type ReportDevice, type ReportPayload } from "@/lib/reportData";
+import type { QcArticle } from "@/lib/qcArticles";
+import type { Program } from "@/lib/types";
 
 type ReportClientProps = {
-  devices: Device[];
-  programs: Program[];
+  devices: ReportDevice[];
+  programs: Pick<Program, "id" | "program_name">[];
+  articles: Pick<QcArticle, "id" | "article_number">[];
   initialFilters: MeasurementFilters;
 };
 
@@ -104,12 +92,15 @@ function WidthChart({ payload }: { payload: ReportPayload }) {
   );
 }
 
-export function ReportClient({ devices, programs, initialFilters }: ReportClientProps) {
+export function ReportClient({ devices, programs, articles, initialFilters }: ReportClientProps) {
   const [draftFilters, setDraftFilters] = useState<MeasurementFilters>(initialFilters);
   const [activeFilters, setActiveFilters] = useState<MeasurementFilters>(initialFilters);
   const [payload, setPayload] = useState<ReportPayload>(emptyPayload);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
+  const isQcDevice = (id: string) => isQcReportDevice(devices.find((device) => device.id === id));
+  const qc = isQcDevice(draftFilters.deviceId);
+  const options = qc ? articles.map((article) => ({ id: article.id, program_name: article.article_number })) : programs;
 
   const activeQuery = useMemo(() => queryFromFilters(activeFilters), [activeFilters]);
 
@@ -150,8 +141,12 @@ export function ReportClient({ devices, programs, initialFilters }: ReportClient
     };
   }, [activeQuery]);
 
-  function updateDraft(key: keyof MeasurementFilters, value: string) {
-    setDraftFilters((current) => ({ ...current, [key]: value }));
+  function selectDevice(deviceId: string) {
+    setDraftFilters((current) => ({
+      ...current,
+      deviceId,
+      programId: isQcDevice(current.deviceId) === isQcDevice(deviceId) ? current.programId : ""
+    }));
   }
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
@@ -186,7 +181,7 @@ export function ReportClient({ devices, programs, initialFilters }: ReportClient
         <form className="form-grid two-column" onSubmit={applyFilters}>
           <label>
             Machine / Device
-            <select value={draftFilters.deviceId} onChange={(event) => updateDraft("deviceId", event.target.value)}>
+            <select value={draftFilters.deviceId} onChange={(event) => selectDevice(event.target.value)}>
               <option value="">All machines</option>
               {devices.map((device) => (
                 <option key={device.id} value={device.id}>
@@ -196,10 +191,10 @@ export function ReportClient({ devices, programs, initialFilters }: ReportClient
             </select>
           </label>
           <label>
-            Program
-            <select value={draftFilters.programId} onChange={(event) => updateDraft("programId", event.target.value)}>
-              <option value="">All programs</option>
-              {programs.map((program) => (
+            {qc ? "Article number" : "Program"}
+            <select value={draftFilters.programId} onChange={(event) => setDraftFilters({ ...draftFilters, programId: event.target.value })}>
+              <option value="">{qc ? "All articles" : "All programs"}</option>
+              {options.map((program) => (
                 <option key={program.id} value={program.id}>
                   {program.program_name}
                 </option>
@@ -266,7 +261,7 @@ export function ReportClient({ devices, programs, initialFilters }: ReportClient
               <tr>
                 <th>Time</th>
                 <th>Station</th>
-                <th>Program</th>
+                <th>{payload.qc ? "Article number" : "Program"}</th>
                 <th>Reading</th>
                 <th>Width</th>
               </tr>

@@ -273,12 +273,16 @@ chmod 600 qc_device_config.json
 The example uses `https://width-tracker.vercel.app` as the shared web app URL. Enter the new Pi's token in `qc_device_config.json`, then run `python3 pi_qc_width_app.py`. A `WIDTH_DEVICE_API_BASE` or `WIDTH_DEVICE_TOKEN` environment variable takes precedence over the file.
 
 1. Select **Calibrate** and enter the initial password `1111`. The first attempt creates `qc_calibration_password.json`. Change its `password` string on the Pi to use a different password. The dialog includes a touchscreen number pad.
-2. Place a known-width reference in the packing-box fixture. On a Camera Module 3, select **Set Focus**, use **Autofocus** or adjust the live preview with the slider and **−/+**, then select **Save Focus**. Select **Start Calibration** to measure the reference. The reference defaults to 100 mm. Set `WIDTH_CALIBRATION_WIDTH_MM` before launch to use a different width. `qc_edge_detect_settings.json` stores the width calibration and the lens position the station restores for measurements.
-3. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.
-4. Select **Start batch**, then place and align a tape. After the station captures its width, remove the tape until the screen prompts you to place the next one. Repeat for as many readings as the batch needs.
-5. Select **SAVE** to write the readings to the Pi's `qc_width_tracker.sqlite3` file and start upload. If Wi-Fi is down, the saved batch stays queued across restarts and retries automatically.
+2. In **Calibrate**, use the **Resolution** dropdown to choose a camera mode while watching the live feed. On a Camera Module 3, use **Set Focus** to autofocus or adjust with the slider and **−/+**, then select **Save Focus**.
+3. For lens distortion, open **Checkerboard Calibration** and show a flat printed checkerboard with a white margin. The defaults are 9 × 6 inner corners, which is a board with 10 × 7 squares. Set the row and column counts to match your print. Capture at least 10 detected views across the frame at different tilts, then select **Calibrate & Save**.
+4. Place the known-width reference in the fixture. Tap **Reference** to enter its width in millimetres to two decimal places, then select **Start Calibration**. The default is 100.00 mm. The app stores the camera resolution, focus, lens correction and width scale in `qc_edge_detect_settings.json`. Changing resolution or focus requires a new checkerboard calibration if you use lens correction. Run width calibration after those changes or after saving a new lens correction.
+5. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.
+6. Select **Start batch**, then place and align a tape. After the station captures its width, remove the tape until the screen prompts you to place the next one. Repeat for as many readings as the batch needs.
+7. Select **SAVE** to write the readings to the Pi's `qc_width_tracker.sqlite3` file and start upload. If Wi-Fi is down, the saved batch stays queued across restarts and retries automatically.
 
 **Manual** shows the live width for a spot check. Use **Start batch** to record readings for the web app.
+
+In **Reports**, select the QC device to filter and export its measurements by elastic article number and date range.
 
 ## Vercel Deployment
 

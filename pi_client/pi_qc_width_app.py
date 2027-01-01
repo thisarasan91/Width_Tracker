@@ -9,7 +9,7 @@ import queue
 import re
 import threading
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Callable
@@ -19,6 +19,10 @@ import numpy as np
 
 import edge_detect
 import pi_width_cloud_app as loom
+from qc_calibration import (
+    MIN_CHECKERBOARD_VIEWS, CheckerboardView, DistortionCalibration, calibrate_distortion,
+    find_checkerboard, is_new_checkerboard_view,
+)
 from qc_camera_focus import CameraFocus, FocusPreview, FocusRange
 from qc_width_device_client import QCDeviceClient, QCDeviceClientError, measurement_timestamp_utc
 
@@ -26,6 +30,8 @@ from qc_width_device_client import QCDeviceClient, QCDeviceClientError, measurem
 BATCH_NUMBER_PATTERN = re.compile(r"[A-Za-z0-9]{0,100}")
 QC_SETTINGS_FILE = "qc_edge_detect_settings.json"
 CALIBRATION_PASSWORD_PATH = Path(__file__).with_name("qc_calibration_password.json")
+DEFAULT_RESOLUTION = (edge_detect.CAP_W, edge_detect.CAP_H)
+WIDTH_REFERENCE_PATTERN = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
 
 
 def load_camera_settings() -> None:
@@ -40,10 +46,10 @@ def load_camera_settings() -> None:
     loom.load_alignment_settings()
 
 
-def save_calibration(width_px: float) -> None:
-    scale = loom.CALIBRATION_WIDTH_MM / width_px
+def save_calibration(width_px: float, reference_width: float) -> None:
+    scale = reference_width / width_px
     settings = loom.read_settings_json()
-    settings.update(edge_detect.get_params(), use_mm=True, mm_per_pixel=scale)
+    settings.update(edge_detect.get_params(), use_mm=True, mm_per_pixel=scale, calibration_width_mm=reference_width)
     write_camera_settings(settings)
     edge_detect.MM_PER_PIXEL = scale
     edge_detect.USE_MM = True
@@ -90,6 +96,23 @@ class CameraRequest:
     lens_position: float | None
     params: dict[str, Any] | None = None
     autofocus: bool = False
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION
+    distortion: DistortionCalibration | None = None
+    checkerboard: tuple[int, int] | None = None
+    views: tuple[np.ndarray, ...] = ()
+
+
+@dataclass(frozen=True)
+class MeasurementFrame:
+    image: np.ndarray
+    result: dict[str, Any]
+    alignment: dict[str, Any]
+    resolution: tuple[int, int]
+    resolutions: tuple[tuple[int, int], ...]
+
+
+def resolution_label(size: tuple[int, int]) -> str:
+    return f"{size[0]} × {size[1]}"
 
 
 class FocusDialog(tk.Toplevel):
@@ -172,8 +195,8 @@ class FocusDialog(tk.Toplevel):
         self.status.set("Autofocus running…")
         self.update_buttons()
 
-    def take_request(self, generation: int) -> CameraRequest:
-        request = CameraRequest(generation, self.requested_position, autofocus=self.autofocus_pending)
+    def take_request(self, generation: int, resolution: tuple[int, int]) -> CameraRequest:
+        request = CameraRequest(generation, self.requested_position, autofocus=self.autofocus_pending, resolution=resolution)
         self.autofocus_pending = False
         return request
 
@@ -198,6 +221,100 @@ class FocusDialog(tk.Toplevel):
         self.limits = None
         self.status.set(message)
         self.update_buttons()
+
+
+class CheckerboardDialog(tk.Toplevel):
+    def __init__(self, root: tk.Tk, close: Callable[[], None]) -> None:
+        super().__init__(root)
+        self.title("Checkerboard Calibration")
+        self.transient(root)
+        self.protocol("WM_DELETE_WINDOW", close)
+        self.bind("<Escape>", lambda _event: close())
+        self.geometry(f"{min(root.winfo_width() - 32, 760)}x{min(root.winfo_height() - 48, 430)}")
+        self.columns = tk.IntVar(self, 9)
+        self.rows = tk.IntVar(self, 6)
+        self.status = tk.StringVar(self, "Show the printed checkerboard to the camera.")
+        self.view_status = tk.StringVar(self)
+        self.latest: CheckerboardView | None = None
+        self.views: list[np.ndarray] = []
+        self.solving = False
+        self.solve_requested = False
+        self.preview_image: tk.PhotoImage | None = None
+
+        panel = ttk.Frame(self, padding=10)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        pattern = ttk.Frame(panel)
+        pattern.grid(row=0, column=0, sticky="ew")
+        ttk.Label(pattern, text="Inner corners").pack(side="left", padx=(0, 8))
+        self.pattern_inputs = []
+        for label, variable in (("Columns", self.columns), ("Rows", self.rows)):
+            ttk.Label(pattern, text=label).pack(side="left", padx=(0, 4))
+            spinbox = ttk.Spinbox(pattern, from_=3, to=20, textvariable=variable, width=4, state="readonly")
+            spinbox.pack(side="left", padx=(0, 10))
+            self.pattern_inputs.append(spinbox)
+        self.canvas = tk.Canvas(panel, width=1, height=1, background="#111827", highlightthickness=0)
+        self.canvas.grid(row=1, column=0, sticky="nsew", pady=5)
+        self.preview_item = self.canvas.create_image(0, 0)
+        ttk.Label(panel, textvariable=self.view_status).grid(row=2, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.status, wraplength=640).grid(row=3, column=0, sticky="w", pady=3)
+
+        actions = ttk.Frame(panel)
+        actions.grid(row=4, column=0, sticky="ew")
+        self.capture_button = ttk.Button(actions, text="Capture View", style="Touch.TButton", command=self.capture_view)
+        self.capture_button.pack(side="left")
+        self.solve_button = ttk.Button(actions, text="Calibrate & Save", style="Touch.TButton", command=self.solve)
+        self.solve_button.pack(side="left", padx=6)
+        self.reset_button = ttk.Button(actions, text="Reset Views", style="Touch.TButton", command=self.reset)
+        self.reset_button.pack(side="left")
+        ttk.Button(actions, text="Cancel", style="Touch.TButton", command=close).pack(side="right")
+        self.update_controls()
+        self.grab_set()
+
+    def pattern(self) -> tuple[int, int]:
+        return self.columns.get(), self.rows.get()
+
+    def update_controls(self) -> None:
+        detected = self.latest is not None and self.latest.pattern == self.pattern() and self.latest.corners is not None
+        self.capture_button.state(["!disabled" if detected and not self.solving else "disabled"])
+        self.solve_button.state(["!disabled" if len(self.views) >= MIN_CHECKERBOARD_VIEWS and not self.solving else "disabled"])
+        self.reset_button.state(["!disabled" if self.views and not self.solving else "disabled"])
+        for spinbox in self.pattern_inputs:
+            spinbox.state(["disabled" if self.views else "!disabled"])
+        detection = "Checkerboard detected" if detected else "Looking for the checkerboard"
+        self.view_status.set(f"{detection}  |  Views: {len(self.views)} / {MIN_CHECKERBOARD_VIEWS} minimum")
+
+    def show_view(self, view: CheckerboardView) -> None:
+        self.latest = view
+        self.update_controls()
+        self.preview_image = paint_preview(self.canvas, self.preview_item, view.preview) or self.preview_image
+
+    def capture_view(self) -> None:
+        view = self.latest
+        if view is None or view.pattern != self.pattern() or view.corners is None:
+            return
+        if not is_new_checkerboard_view(view, self.views):
+            self.status.set("Move or tilt the board before capturing another view.")
+            return
+        self.views.append(view.corners)
+        self.status.set("Move the board around the frame and tilt it at different angles.")
+        self.update_controls()
+
+    def solve(self) -> None:
+        self.solving = self.solve_requested = True
+        self.status.set("Calculating lens correction…")
+        self.update_controls()
+
+    def reset(self) -> None:
+        self.views.clear()
+        self.status.set("Show the printed checkerboard to the camera.")
+        self.update_controls()
+
+    def show_error(self, message: str) -> None:
+        self.solving = False
+        self.status.set(message)
+        self.update_controls()
 
 
 class QCCapture(loom.WidthCloudApp):
@@ -247,10 +364,22 @@ class QCWidthApp:
         self.active_article_id: str | None = None
         self.active_batch_number = ""
         self.last_saved_batch: tuple[str, int] | None = None
-        position = loom.read_settings_json().get("lens_position")
+        settings = loom.read_settings_json()
+        position = settings.get("lens_position")
         self.saved_lens_position = float(position) if type(position) in (int, float) and math.isfinite(position) else None
+        dimensions = settings.get("camera_resolution")
+        self.resolution = (
+            (dimensions[0], dimensions[1]) if isinstance(dimensions, list) and len(dimensions) == 2
+            and all(type(value) is int and value > 0 for value in dimensions) else DEFAULT_RESOLUTION
+        )
+        self.requested_resolution = self.resolution
+        self.resolutions: tuple[tuple[int, int], ...] = ()
+        self.distortion = DistortionCalibration.load(settings.get("distortion_calibration"), self.resolution)
+        width = loom.parse_float(settings.get("calibration_width_mm"), loom.CALIBRATION_WIDTH_MM)
+        self.reference_width = round(width if width is not None and 0.01 <= width <= 10000 else 100, 2)
         self.calibration_running = False
         self.focus_dialog: FocusDialog | None = None
+        self.checkerboard_dialog: CheckerboardDialog | None = None
 
         self.network_events: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self.network_active = False
@@ -392,13 +521,42 @@ class QCWidthApp:
 
         self.camera_page = ttk.Frame(container)
         self.camera_page.columnconfigure(0, weight=1)
-        self.camera_page.rowconfigure(2, weight=1)
+        self.camera_page.rowconfigure(3, weight=1)
         ttk.Label(self.camera_page, textvariable=self.camera_title, font=("TkDefaultFont", 14, "bold")).grid(
             row=0, column=0, columnspan=2, sticky="w"
         )
-        ttk.Label(self.camera_page, textvariable=self.camera_status).grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Label(self.camera_page, textvariable=self.camera_status, wraplength=720).grid(
+            row=1, column=0, columnspan=2, sticky="w",
+        )
+        self.calibration_controls = ttk.Frame(self.camera_page)
+        self.calibration_controls.columnconfigure(0, weight=1)
+        self.resolution_button = ttk.Button(
+            self.calibration_controls, style="Touch.TButton", command=self.toggle_resolutions, state="disabled",
+        )
+        self.resolution_button.grid(row=0, column=0, sticky="w")
+        self.reference_button = ttk.Button(
+            self.calibration_controls, style="Touch.TButton", command=self.edit_reference_width,
+        )
+        self.reference_button.grid(row=0, column=1, sticky="w", padx=6)
+        self.checkerboard_button = ttk.Button(
+            self.calibration_controls, text="Checkerboard Calibration", style="Touch.TButton", command=self.open_checkerboard,
+        )
+        self.checkerboard_button.grid(row=0, column=2, sticky="e")
+        self.resolution_menu = ttk.Frame(self.calibration_controls)
+        self.resolution_menu.columnconfigure(0, weight=1)
+        self.resolution_list = tk.Listbox(
+            self.resolution_menu, height=4, font=("TkDefaultFont", 15), exportselection=False,
+            background="#ffffff", foreground="#111827", selectbackground="#1d4ed8", selectforeground="#ffffff",
+        )
+        self.resolution_list.grid(row=0, column=0, sticky="ew")
+        resolution_scroll = tk.Scrollbar(self.resolution_menu, width=24, command=self.resolution_list.yview)
+        resolution_scroll.grid(row=0, column=1, sticky="ns")
+        self.resolution_list.configure(yscrollcommand=resolution_scroll.set)
+        self.resolution_list.bind("<ButtonRelease-1>", self.select_resolution)
+        self.resolution_list.bind("<Return>", lambda _event: self.select_resolution())
+
         self.preview = tk.Canvas(self.camera_page, width=1, height=1, background="#111827", highlightthickness=0)
-        self.preview.grid(row=2, column=0, sticky="nsew", pady=5)
+        self.preview.grid(row=3, column=0, sticky="nsew", pady=5)
         self.preview_item = self.preview.create_image(0, 0)
 
         self.readings_panel = ttk.Frame(self.camera_page, padding=(8, 5, 0, 5))
@@ -412,7 +570,7 @@ class QCWidthApp:
         self.readings_list.configure(yscrollcommand=scrollbar.set)
 
         camera_actions = ttk.Frame(self.camera_page)
-        camera_actions.grid(row=3, column=0, columnspan=2, sticky="ew")
+        camera_actions.grid(row=4, column=0, columnspan=2, sticky="ew")
         ttk.Button(camera_actions, text="Back", style="Touch.TButton", command=self.back).pack(side="left")
         self.camera_settings = ttk.Button(
             camera_actions, text="Camera settings", style="Touch.TButton", command=edge_detect.open_params_window,
@@ -545,44 +703,87 @@ class QCWidthApp:
             self.notice.set("Could not read the calibration password. Check qc_calibration_password.json.")
             return
 
+        def submit(value: str) -> str | None:
+            if value != password:
+                return "Incorrect password"
+            self.open_camera("calibration")
+            return None
+
+        self.prompt_calibration_value("Calibration Password", "Enter calibration password", "Unlock", "", submit, masked=True)
+
+    def prompt_calibration_value(
+        self, title: str, label: str, action: str, initial: str,
+        submit: Callable[[str], str | None], *, masked: bool = False,
+    ) -> None:
         dialog = tk.Toplevel(self.root)
-        dialog.title("Calibration Password")
+        dialog.title(title)
         dialog.transient(self.root)
-        entered = tk.StringVar(dialog)
-        prompt = tk.StringVar(dialog, "Enter calibration password")
+        entered = tk.StringVar(dialog, initial)
+        prompt = tk.StringVar(dialog, label)
         panel = ttk.Frame(dialog, padding=14)
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, textvariable=prompt).grid(row=0, column=0, columnspan=3, pady=(0, 6))
-        entry = ttk.Entry(panel, textvariable=entered, show="*", font=("TkDefaultFont", 16))
+        entry = ttk.Entry(panel, textvariable=entered, show="*" if masked else "", font=("TkDefaultFont", 16))
         entry.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 6))
 
-        def unlock(_event: tk.Event | None = None) -> None:
-            if entered.get() != password:
-                prompt.set("Incorrect password")
-                entered.set("")
+        def confirm(_event: tk.Event | None = None) -> None:
+            error = submit(entered.get())
+            if error:
+                prompt.set(error)
+                if masked:
+                    entered.set("")
                 entry.focus_set()
                 return
             dialog.destroy()
-            self.open_camera("calibration")
+
+        def type_key(key: str) -> None:
+            if entry.selection_present():
+                entry.delete("sel.first", "sel.last")
+            entry.insert("insert", key)
+
+        def backspace() -> None:
+            if entry.selection_present():
+                entry.delete("sel.first", "sel.last")
+            elif entry.index("insert") > 0:
+                entry.delete(entry.index("insert") - 1)
 
         for index, digit in enumerate("1234567890"):
             row, column = divmod(index, 3)
             ttk.Button(
-                panel, text=digit, style="Touch.TButton", command=lambda key=digit: entered.set(entered.get() + key),
+                panel, text=digit, style="Touch.TButton", command=lambda key=digit: type_key(key),
             ).grid(row=row + 2, column=column, sticky="ew", padx=2, pady=2)
+        if not masked:
+            ttk.Button(panel, text=".", style="Touch.TButton", command=lambda: type_key(".")).grid(
+                row=5, column=1, sticky="ew", padx=2, pady=2,
+            )
         ttk.Button(
-            panel, text="Backspace", style="Touch.TButton", command=lambda: entered.set(entered.get()[:-1]),
-        ).grid(row=5, column=1, sticky="ew", padx=2, pady=2)
-        ttk.Button(panel, text="Unlock", style="Touch.TButton", command=unlock).grid(
+            panel, text="Backspace", style="Touch.TButton", command=backspace,
+        ).grid(row=6, column=0, columnspan=3, sticky="ew", padx=2, pady=2)
+        ttk.Button(panel, text=action, style="Touch.TButton", command=confirm).grid(
             row=5, column=2, sticky="ew", padx=2, pady=2,
         )
         ttk.Button(panel, text="Cancel", style="Touch.TButton", command=dialog.destroy).grid(
-            row=6, column=0, columnspan=3, sticky="ew", pady=(6, 0),
+            row=7, column=0, columnspan=3, sticky="ew", pady=(6, 0),
         )
-        dialog.bind("<Return>", unlock)
+        dialog.bind("<Return>", confirm)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.grab_set()
         entry.focus_set()
+        entry.selection_range(0, tk.END)
+
+    def edit_reference_width(self) -> None:
+        self.pause_calibration()
+
+        def submit(text: str) -> str | None:
+            if not WIDTH_REFERENCE_PATTERN.fullmatch(text.strip()) or not 0 < float(text) <= 10000:
+                return "Enter a positive width in mm with up to 2 decimals"
+            self.reference_width = float(text)
+            self.update_calibration_controls()
+            return None
+
+        self.prompt_calibration_value(
+            "Reference Width", "Enter the reference width in mm", "Apply", f"{self.reference_width:.2f}", submit,
+        )
 
     def open_camera(self, mode: str) -> None:
         self.mode = mode
@@ -600,9 +801,11 @@ class QCWidthApp:
         self.preview_image = None
         self.focus_button.pack_forget()
         self.calibrate_button.pack_forget()
+        self.calibration_controls.grid_remove()
+        self.resolution_menu.grid_remove()
         if mode == "batch":
             self.camera_status.set("Place the first tape")
-            self.readings_panel.grid(row=2, column=1, sticky="nsew")
+            self.readings_panel.grid(row=3, column=1, sticky="nsew")
             self.save_button.state(["disabled"])
             self.save_button.pack(side="left", padx=8)
             self.camera_settings.pack_forget()
@@ -614,11 +817,53 @@ class QCWidthApp:
                 self.camera_title.set("Manual live width")
                 self.camera_status.set("Place tape to view the current width")
             else:
-                self.camera_title.set(f"Calibrate with a {loom.CALIBRATION_WIDTH_MM:g} mm reference")
-                self.camera_status.set("Place the reference on the center guide, then select Start Calibration")
+                self.camera_title.set("QC Calibration")
+                self.calibration_controls.grid(row=2, column=0, columnspan=2, sticky="ew")
+                self.pause_calibration()
                 self.focus_button.pack(side="left", padx=8)
                 self.calibrate_button.pack(side="left", padx=8)
-                self.calibrate_button.state(["!disabled"])
+
+    def update_calibration_controls(self) -> None:
+        changing = self.requested_resolution != self.resolution
+        self.resolution_button.configure(text=f"Resolution {resolution_label(self.requested_resolution)} ▾")
+        self.resolution_button.state(["!disabled" if self.resolutions and not changing else "disabled"])
+        self.reference_button.configure(text=f"Reference {self.reference_width:.2f} mm")
+        for button in (self.focus_button, self.checkerboard_button, self.calibrate_button):
+            button.state(["disabled" if changing else "!disabled"])
+        if self.calibration_running:
+            self.calibrate_button.state(["disabled"])
+
+    def pause_calibration(self) -> None:
+        self.calibration_running = False
+        self.update_calibration_controls()
+        self.camera_status.set("Place the reference on the center guide, then select Start Calibration")
+
+    def toggle_resolutions(self) -> None:
+        if self.resolution_menu.winfo_manager():
+            self.resolution_menu.grid_remove()
+            return
+        self.resolution_list.delete(0, tk.END)
+        self.resolution_list.insert(tk.END, *(resolution_label(size) for size in self.resolutions))
+        self.resolution_menu.grid(row=1, column=0, columnspan=3, sticky="ew")
+        self.resolution_list.focus_set()
+
+    def select_resolution(self, event: tk.Event | None = None) -> None:
+        choice = self.resolution_list.curselection()
+        if event is not None:
+            index = self.resolution_list.nearest(event.y)
+            bounds = self.resolution_list.bbox(index)
+            if bounds is None or not bounds[1] <= event.y < bounds[1] + bounds[3]:
+                return
+            choice = (index,)
+        if not choice:
+            return
+        self.resolution_menu.grid_remove()
+        self.requested_resolution = self.resolutions[choice[0]]
+        self.pause_calibration()
+        if self.requested_resolution != self.resolution:
+            self.camera_generation += 1
+            self.camera_failed = False
+            self.camera_status.set("Opening the selected resolution…")
 
     def start_calibration(self) -> None:
         self.capture.begin("calibration")
@@ -626,12 +871,61 @@ class QCWidthApp:
         self.camera_failed = False
         self.calibrate_button.state(["disabled"])
 
+    def update_optics(self, **updates: Any) -> None:
+        settings = loom.read_settings_json()
+        settings.update(updates, use_mm=False)
+        write_camera_settings(settings)
+        edge_detect.USE_MM = False
+
+    def confirm_resolution(self, resolution: tuple[int, int]) -> None:
+        try:
+            self.update_optics(camera_resolution=resolution, distortion_calibration=None)
+        except OSError as exc:
+            self.requested_resolution = self.resolution
+            self.notice.set(f"Could not save resolution. {exc}")
+        else:
+            self.resolution = resolution
+            self.distortion = None
+            self.notice.set("Resolution saved. Run width calibration before measuring.")
+        self.pause_calibration()
+
+    def open_checkerboard(self) -> None:
+        if self.mode != "calibration" or self.checkerboard_dialog is not None:
+            return
+        if edge_detect.params_window_open:
+            edge_detect.close_params_window()
+        self.resolution_menu.grid_remove()
+        self.pause_calibration()
+        self.camera_failed = False
+        self.camera_generation += 1
+        self.checkerboard_dialog = CheckerboardDialog(self.root, self.close_checkerboard)
+
+    def close_checkerboard(self) -> None:
+        if self.checkerboard_dialog is None:
+            return
+        self.checkerboard_dialog.destroy()
+        self.checkerboard_dialog = None
+        self.camera_generation += 1
+        self.camera_failed = False
+
+    def save_distortion(self, calibration: DistortionCalibration) -> None:
+        try:
+            self.update_optics(distortion_calibration=asdict(calibration))
+        except OSError as exc:
+            if self.checkerboard_dialog is not None:
+                self.checkerboard_dialog.show_error(f"Could not save lens correction. {exc}")
+            return
+        self.distortion = calibration
+        self.close_checkerboard()
+        self.notice.set(f"Lens correction saved ({calibration.rms_error:.2f} px error). Run width calibration next.")
+
     def open_focus(self) -> None:
         if self.mode != "calibration" or self.focus_dialog is not None:
             return
         if edge_detect.params_window_open:
             edge_detect.close_params_window()
-        self.calibration_running = False
+        self.resolution_menu.grid_remove()
+        self.pause_calibration()
         self.camera_failed = False
         self.camera_generation += 1
         self.focus_dialog = FocusDialog(self.root, self.saved_lens_position, self.save_focus, self.close_focus)
@@ -643,18 +937,17 @@ class QCWidthApp:
         self.focus_dialog = None
         self.camera_generation += 1
         self.camera_failed = False
-        self.calibrate_button.state(["!disabled"])
-        self.camera_status.set("Place the reference on the center guide, then select Start Calibration")
+        self.pause_calibration()
 
     def save_focus(self) -> None:
         dialog = self.focus_dialog
         if dialog is None or dialog.preview_position is None or dialog.save_button.instate(["disabled"]):
             return
         position = dialog.preview_position
-        settings = loom.read_settings_json()
-        settings["lens_position"] = position
         try:
-            write_camera_settings(settings)
+            if position != self.saved_lens_position:
+                self.update_optics(lens_position=position, distortion_calibration=None)
+                self.distortion = None
         except OSError as exc:
             dialog.status.set(f"Could not save focus. {exc}")
             return
@@ -664,8 +957,10 @@ class QCWidthApp:
 
     def show_setup(self) -> None:
         self.close_focus()
+        self.close_checkerboard()
         if edge_detect.params_window_open:
             edge_detect.close_params_window()
+        self.requested_resolution = self.resolution
         self.mode = "setup"
         self.camera_generation += 1
         self.capture.begin()
@@ -741,22 +1036,55 @@ class QCWidthApp:
     def camera_worker(self) -> None:
         camera = None
         focus = None
+        configured_resolution = None
+        resolutions = None
+        cached_distortion = None
+        maps = None
         try:
             while (request := self.camera_requests.get()) is not None:
                 try:
                     if camera is None:
-                        camera = loom.init_camera()
+                        camera = edge_detect.Picamera2()
+                    if resolutions is None:
+                        supported = {tuple(mode["size"]) for mode in camera.sensor_modes if "size" in mode}
+                        supported.add(DEFAULT_RESOLUTION)
+                        resolutions = tuple(sorted(supported, key=lambda size: (size[0] * size[1], size)))
+                    if request.resolution not in resolutions:
+                        raise ValueError("Select an available camera resolution.")
+                    if configured_resolution != request.resolution:
+                        if configured_resolution is not None:
+                            camera.stop()
+                        configured_resolution = None
+                        focus = None
+                        camera.configure(camera.create_preview_configuration(
+                            main={"size": request.resolution, "format": "RGB888"},
+                            controls={"FrameRate": edge_detect.FPS},
+                        ))
+                        camera.start()
+                        configured_resolution = request.resolution
                     if focus is None:
                         focus = CameraFocus(camera)
-                    if request.params is None:
+                    if request.checkerboard is not None and request.views:
+                        data = calibrate_distortion(request.resolution, request.checkerboard, request.views)
+                    elif request.params is None and request.checkerboard is None:
                         data = focus.preview(request.lens_position, request.autofocus)
                     else:
                         focus.lock(request.lens_position)
                         frame = camera.capture_array()
-                        result = edge_detect.detect_parallel_edges_and_width(frame, request.params)
-                        alignment = loom.get_configured_alignment_status(frame, result)
-                        display = loom.draw_detection_overlay(frame, result, request.params)
-                        data = (display, result, alignment)
+                        if (frame.shape[1], frame.shape[0]) != request.resolution:
+                            raise ValueError("The camera did not produce the selected resolution.")
+                        if request.checkerboard is not None:
+                            data = find_checkerboard(frame, request.checkerboard)
+                        else:
+                            if cached_distortion != request.distortion:
+                                maps = request.distortion.maps() if request.distortion is not None else None
+                                cached_distortion = request.distortion
+                            if maps is not None:
+                                frame = cv2.remap(frame, *maps, interpolation=cv2.INTER_LINEAR)
+                            result = edge_detect.detect_parallel_edges_and_width(frame, request.params)
+                            alignment = loom.get_configured_alignment_status(frame, result)
+                            display = loom.draw_detection_overlay(frame, result, request.params)
+                            data = MeasurementFrame(display, result, alignment, request.resolution, resolutions)
                 except Exception as exc:
                     self.camera_events.put((request.generation, exc))
                 else:
@@ -797,21 +1125,48 @@ class QCWidthApp:
                     self.camera_failed = True
                     if self.focus_dialog is not None:
                         self.focus_dialog.show_error(str(data))
+                    elif self.checkerboard_dialog is not None:
+                        self.camera_failed = not self.checkerboard_dialog.solving
+                        self.checkerboard_dialog.show_error(str(data))
+                    elif self.requested_resolution != self.resolution:
+                        self.requested_resolution = self.resolution
+                        self.camera_failed = False
+                        self.pause_calibration()
+                        self.notice.set(f"Could not switch resolution. {data}")
                     else:
                         self.live_width.set("")
                         self.camera_status.set(f"Camera unavailable. {data}")
+                elif isinstance(data, DistortionCalibration):
+                    self.save_distortion(data)
+                elif self.checkerboard_dialog is not None:
+                    self.checkerboard_dialog.show_view(data)
                 elif self.focus_dialog is not None:
                     self.focus_dialog.show_preview(data)
                 else:
-                    self.show_frame(*data)
+                    if self.resolutions != data.resolutions:
+                        self.resolutions = data.resolutions
+                        self.update_calibration_controls()
+                    if self.resolution != data.resolution:
+                        self.confirm_resolution(data.resolution)
+                    self.show_frame(data.image, data.result, data.alignment)
 
         if self.mode != "setup" and not self.camera_active and not self.camera_failed:
             self.camera_active = True
-            if self.focus_dialog is not None:
-                self.camera_requests.put(self.focus_dialog.take_request(self.camera_generation))
+            if self.checkerboard_dialog is not None:
+                dialog = self.checkerboard_dialog
+                views = tuple(dialog.views) if dialog.solve_requested else ()
+                dialog.solve_requested = False
+                self.camera_requests.put(CameraRequest(
+                    self.camera_generation, self.saved_lens_position, resolution=self.resolution,
+                    checkerboard=dialog.pattern(), views=views,
+                ))
+            elif self.focus_dialog is not None:
+                self.camera_requests.put(self.focus_dialog.take_request(self.camera_generation, self.resolution))
             else:
                 self.camera_requests.put(CameraRequest(
                     self.camera_generation, self.saved_lens_position, edge_detect.get_params(),
+                    resolution=self.requested_resolution,
+                    distortion=self.distortion if self.requested_resolution == self.resolution else None,
                 ))
         self.root.after(40, self.poll_events)
 
@@ -824,7 +1179,7 @@ class QCWidthApp:
                 status = self.capture.update_measurement_capture(dict(result, width_mm=None), alignment)
                 if self.capture.calibration_width_px is not None:
                     try:
-                        save_calibration(self.capture.calibration_width_px)
+                        save_calibration(self.capture.calibration_width_px, self.reference_width)
                     except OSError as exc:
                         self.camera_failed = True
                         status = f"Could not save calibration. {exc}"

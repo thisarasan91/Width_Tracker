@@ -16,7 +16,7 @@ function escapeCsv(value: unknown) {
 
 export function reportPayloadToCsv(payload: ReportPayload) {
   const lines = [
-    ["Program", payload.programName],
+    [payload.qc ? "Article number" : "Program", payload.programName],
     ["Data Range", payload.dateRange],
     [],
     ["Timestamp", "Width"]

@@ -21,7 +21,7 @@ function buildPageContent(payload: ReportPayload) {
   const rows = payload.rows;
   const content: string[] = [
     "0.1 w",
-    pdfText("TB Meter Report", 50, 790, 18),
+    pdfText(payload.qc ? "QC Width Report" : "TB Meter Report", 50, 790, 18),
     pdfText(payload.programName, 50, 766, 12),
     pdfText(payload.dateRange, 50, 748, 10)
   ];
