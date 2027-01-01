@@ -63,7 +63,9 @@ Or paste each migration into the Supabase SQL editor:
 - `supabase/migrations/202605030001_initial_schema.sql`
 - `supabase/migrations/202605030002_rls_policies.sql`
 - `supabase/migrations/202605080001_program_tolerances.sql`
+- `supabase/migrations/202605180001_round_measurement_values.sql`
 - `supabase/migrations/202605190001_device_settings.sql`
+- `supabase/migrations/202612310001_qc_width_tracker.sql`
 
 The schema includes:
 
@@ -254,6 +256,28 @@ python width_device_client.py
 ```
 
 The function `capture_width_for_label()` currently prompts for a numeric value. Replace that function with serial, GPIO, USB, or sensor-specific measurement code when the hardware integration is ready.
+
+## QC Width Tracker for packing boxes
+
+Apply the [QC migration](supabase/migrations/202612310001_qc_width_tracker.sql) to the web app's Supabase project and deploy the web app. In **Devices**, register the new Pi 5 and copy its device token. In **QC Width Tracker**, add the elastic article numbers the station will use. The same page shows saved widths by article, batch, and measurement time and supports filtering by article and date range.
+
+On the new Pi, open a terminal in Raspberry Pi OS Desktop and run the QC app from this checkout.
+
+```bash
+sudo apt install -y python3-picamera2 python3-opencv python3-tk python3-requests
+cd ~/width_tracker/pi_client
+cp qc_device_config.example.json qc_device_config.json
+chmod 600 qc_device_config.json
+```
+
+Enter the shared web app URL and the new Pi's token in `qc_device_config.json`, then run `python3 pi_qc_width_app.py`.
+
+1. On the first run, select **Calibrate** and place a known-width reference in the packing-box camera fixture. The reference defaults to 100 mm. Set `WIDTH_CALIBRATION_WIDTH_MM` in the environment before launch to use a different reference width. The station keeps its own calibration in `qc_edge_detect_settings.json`.
+2. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.
+3. Select **Start batch**, then place and align a tape. After the station captures its width, remove the tape until the screen prompts you to place the next one. Repeat for as many readings as the batch needs.
+4. Select **SAVE** to write the readings to the Pi's `qc_width_tracker.sqlite3` file and start upload. If Wi-Fi is down, the saved batch stays queued across restarts and retries automatically.
+
+**Manual** shows the live width for a spot check. Use **Start batch** to record readings for the web app.
 
 ## Vercel Deployment
 

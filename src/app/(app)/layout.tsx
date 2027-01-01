@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Activity, BarChart3, Cpu, Database, Gauge, LogOut, ScrollText } from "lucide-react";
+import { Activity, BarChart3, Cpu, Database, Gauge, LogOut, Ruler, ScrollText } from "lucide-react";
 import { requireUser } from "@/lib/auth";
 import { signOutAction } from "@/lib/actions";
 
@@ -32,6 +32,10 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           <Link className="nav-link" href="/measurements">
             <Database aria-hidden="true" className="icon" />
             Measurements
+          </Link>
+          <Link className="nav-link" href="/qc-width-tracker">
+            <Ruler aria-hidden="true" className="icon" />
+            QC Width Tracker
           </Link>
           <Link className="nav-link" href="/live-monitor">
             <Activity aria-hidden="true" className="icon" />
