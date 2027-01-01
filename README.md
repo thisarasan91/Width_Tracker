@@ -272,10 +272,11 @@ chmod 600 qc_device_config.json
 
 The example uses `https://width-tracker.vercel.app` as the shared web app URL. Enter the new Pi's token in `qc_device_config.json`, then run `python3 pi_qc_width_app.py`. A `WIDTH_DEVICE_API_BASE` or `WIDTH_DEVICE_TOKEN` environment variable takes precedence over the file.
 
-1. On the first run, select **Calibrate** and place a known-width reference in the packing-box camera fixture. The reference defaults to 100 mm. Set `WIDTH_CALIBRATION_WIDTH_MM` in the environment before launch to use a different reference width. The station keeps its own calibration in `qc_edge_detect_settings.json`.
-2. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.
-3. Select **Start batch**, then place and align a tape. After the station captures its width, remove the tape until the screen prompts you to place the next one. Repeat for as many readings as the batch needs.
-4. Select **SAVE** to write the readings to the Pi's `qc_width_tracker.sqlite3` file and start upload. If Wi-Fi is down, the saved batch stays queued across restarts and retries automatically.
+1. Select **Calibrate** and enter the initial password `1111`. The first attempt creates `qc_calibration_password.json`. Change its `password` string on the Pi to use a different password. The dialog includes a touchscreen number pad.
+2. Place a known-width reference in the packing-box fixture. On a Camera Module 3, select **Set Focus**, use **Autofocus** or adjust the live preview with the slider and **−/+**, then select **Save Focus**. Select **Start Calibration** to measure the reference. The reference defaults to 100 mm. Set `WIDTH_CALIBRATION_WIDTH_MM` before launch to use a different width. `qc_edge_detect_settings.json` stores the width calibration and the lens position the station restores for measurements.
+3. With Wi-Fi connected, load the article list at least once so the station can offer the same list offline. Select an article and enter the batch number with the on-screen keyboard. Batch numbers use letters and digits.
+4. Select **Start batch**, then place and align a tape. After the station captures its width, remove the tape until the screen prompts you to place the next one. Repeat for as many readings as the batch needs.
+5. Select **SAVE** to write the readings to the Pi's `qc_width_tracker.sqlite3` file and start upload. If Wi-Fi is down, the saved batch stays queued across restarts and retries automatically.
 
 **Manual** shows the live width for a spot check. Use **Start batch** to record readings for the web app.
 

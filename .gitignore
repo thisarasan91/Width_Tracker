@@ -14,6 +14,7 @@ pi_client/local_measurements_queue.jsonl
 pi_client/measurement_log.csv
 pi_client/program_cache.json
 pi_client/qc_device_config.json
+pi_client/qc_calibration_password.json
 pi_client/qc_edge_detect_settings.json
 pi_client/qc_edge_detect_settings.tmp
 pi_client/qc_width_tracker.sqlite3*
